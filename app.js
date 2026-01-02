@@ -1571,6 +1571,8 @@ let BIBLE = null;
 let CURRENT = { book:null, chap:null, paraIdx:null, paraId:null };
 let READER = { playing:false, q:[], idx:0, synth:window.speechSynthesis||null, scope:null, btn:null, continuous:false };
 let EDITOR_READER = { playing:false, u:null, synth:window.speechSynthesis||null };
+// 성경 읽기(STT) 상태: 현재 절을 맞추면 자동 다음 절로 이동
+let LISTENER = { active:false, rec:null, scope:null, btn:null, q:[], idx:0, book:null, chap:null, paraIdx:null };
 
 /* --------- Boot --------- */
 (async function boot(){
@@ -1814,6 +1816,7 @@ function buildTree(){
         body.innerHTML = `
           <div class="ptoolbar">
             <button class="primary speakBtn">낭독</button>
+            <button class="listenBtn">음성읽기</button>
             <label class="chip"><input type="checkbox" class="keepReading" style="margin-right:6px">계속 낭독</label>
             <button class="ctxBtn btnSummary">내용흐름</button>
             <button class="ctxBtn btnUnitCtx">단위성경속 맥락</button>
@@ -1876,6 +1879,9 @@ function buildTree(){
 
         body.querySelector('.speakBtn').addEventListener('click', ()=>{
           toggleSpeakInline(bookName, chap, idx, detPara, body.querySelector('.speakBtn'));
+        });
+        body.querySelector('.listenBtn').addEventListener('click', ()=>{
+          toggleListenInline(bookName, chap, idx, detPara, body.querySelector('.listenBtn'));
         });
 
         // 컨텍스트 에디터 버튼들
@@ -2316,6 +2322,128 @@ function stopSpeakInline(){
   READER.scope = null; READER.btn = null;
 }
 function updateInlineSpeakBtn(){ if(READER.btn) READER.btn.textContent = READER.playing ? '중지' : '낭독'; }
+
+/* --------- Bible Reading STT (verse-by-verse) --------- */
+function _normalizeForMatch(text){
+  return String(text||'')
+    .toLowerCase()
+    .replace(/\s+/g,'')
+    .replace(/[^\p{L}\p{N}]/gu,'');
+}
+function _simScore(a,b){
+  const A=_normalizeForMatch(a), B=_normalizeForMatch(b);
+  if(!A || !B) return 0;
+  const minLen=Math.min(A.length,B.length), maxLen=Math.max(A.length,B.length);
+  let same=0;
+  for(let i=0;i<minLen;i++){ if(A[i]===B[i]) same++; }
+  // combo: 위치 일치 비율 vs 길이 겹침 비율
+  return Math.max(same/maxLen, minLen/maxLen);
+}
+function _isVerseMatch(recognized, target){
+  const A=_normalizeForMatch(recognized), B=_normalizeForMatch(target);
+  if(!A || !B) return false;
+  // 포함 관계가 크면 바로 성공
+  if (A.length >= 6 && (B.includes(A) || A.includes(B))) return true;
+  return _simScore(A,B) >= 0.58;
+}
+function _listenHighlight(){
+  if(!LISTENER.scope) return;
+  clearReadingHighlight(LISTENER.scope);
+  const cur = LISTENER.q[LISTENER.idx];
+  if(!cur) return;
+  const line = LISTENER.scope.querySelector(`.pline[data-verse="${cur.verse}"]`);
+  if(line){
+    line.classList.add('reading');
+    line.scrollIntoView({block:'center', behavior:'smooth'});
+  }
+}
+function _advanceListening(){
+  LISTENER.idx++;
+  if(LISTENER.idx >= LISTENER.q.length){
+    stopListenInline(true);
+    status('모든 절을 완료했습니다.');
+    return;
+  }
+  _listenHighlight();
+}
+function _handleListenResult(text){
+  if(!LISTENER.active || !text) return;
+  const cur = LISTENER.q[LISTENER.idx];
+  if(!cur){ stopListenInline(); return; }
+  if (_isVerseMatch(text, cur.text)) {
+    _advanceListening();
+  }
+}
+function _resolveStartIdxFromSelection(q){
+  try{
+    const sel = window.getSelection();
+    const anchor = sel?.anchorNode?.parentElement;
+    const line = anchor?.closest?.('.pline');
+    if(line && line.dataset.verse){
+      const v = parseInt(line.dataset.verse,10);
+      const found = q.findIndex(it => parseInt(it.verse,10)===v);
+      if(found>=0) return found;
+    }
+  }catch(_){}
+  return 0;
+}
+function toggleListenInline(book, chap, idx, paraDetailsEl, btnEl){
+  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+  if(!SR){ alert('이 브라우저는 음성 인식을 지원하지 않습니다.'); return; }
+  if(LISTENER.active){
+    stopListenInline();
+    return;
+  }
+  // 읽기(TTS)와 겹치지 않도록 정지
+  if(READER.playing) stopSpeakInline();
+
+  const q = buildQueueFrom(book, chap, idx);
+  if(!q.length){ alert('읽을 절이 없습니다.'); return; }
+
+  const rec = new SR();
+  rec.lang = 'ko-KR';
+  rec.interimResults = true;
+  rec.continuous = true;
+
+  rec.onresult = (e)=>{
+    let txt = '';
+    for(let i=e.resultIndex;i<e.results.length;i++){
+      const r = e.results[i];
+      if(!r || !r[0]) continue;
+      txt += r[0].transcript || '';
+      if(r.isFinal) break;
+    }
+    if(txt.trim()) _handleListenResult(txt);
+  };
+  rec.onend = ()=>{ if(LISTENER.active){ try{ rec.start(); }catch(_){ stopListenInline(); } } };
+  rec.onerror = (e)=>{
+    console.warn('[listenInline] STT error', e);
+    if(['not-allowed','service-not-allowed'].includes(e?.error)){ stopListenInline(); alert('마이크 권한을 허용해 주세요.'); }
+  };
+
+  LISTENER = {
+    active:true, rec,
+    scope: paraDetailsEl,
+    btn: btnEl,
+    q,
+    idx: _resolveStartIdxFromSelection(q),
+    book, chap, paraIdx: idx
+  };
+
+  try{ rec.start(); }catch(err){ console.warn('SpeechRecognition start 실패', err); stopListenInline(); return; }
+  if(LISTENER.btn) LISTENER.btn.textContent = '음성중지';
+  _listenHighlight();
+  status('성경 읽기 음성 인식을 시작했습니다. 현재 절을 따라 읽어 주세요.');
+}
+function stopListenInline(silent){
+  if(LISTENER.rec){
+    try{ LISTENER.rec.onresult = LISTENER.rec.onend = LISTENER.rec.onerror = null; LISTENER.rec.stop(); }catch(_){}
+  }
+  if(LISTENER.scope) clearReadingHighlight(LISTENER.scope);
+  if(LISTENER.btn) LISTENER.btn.textContent = '음성읽기';
+  LISTENER = { active:false, rec:null, scope:null, btn:null, q:[], idx:0, book:null, chap:null, paraIdx:null };
+  if(!silent) status('성경 읽기 음성 인식을 종료했습니다.');
+}
 
 function goToNextParagraphInline(book, chap, idx){
   const chObj = BIBLE.books[book][chap];
